@@ -1,0 +1,111 @@
+# Fork-only evidence for duckdb/duckdb-azure#191, not part of the PR.
+# Logs in with GitHub OIDC, mints a token through a CREDENTIAL_CHAIN secret with REFRESH 'auto',
+# and shows that OneLake's Iceberg REST catalog accepts it.
+name: OneLake OIDC
+on:
+  push:
+    branches: [ onelake-oidc-test ]
+
+permissions:
+  id-token: write
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  onelake:
+    name: credential_chain REFRESH 'auto' against OneLake
+    runs-on: ubuntu-latest
+    env:
+      VCPKG_TARGET_TRIPLET: x64-linux
+      VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
+      GEN: ninja
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: true
+
+      - name: Install ninja
+        run: sudo apt-get update -y -q && sudo apt-get install -y -q ninja-build
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11.1
+        with:
+          vcpkgGitCommitId: 84bab45d415d22042bd0b9081aea57f362da3f35
+
+      - name: Add ccache
+        uses: hendrikmuhs/ccache-action@main
+        continue-on-error: true
+        with:
+          variant: ccache
+          key: ${{ github.job }}
+
+      - name: Build
+        run: make release
+
+      - name: Azure login (GitHub OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Mint a token with REFRESH 'auto' and use it against OneLake
+        env:
+          ONELAKE_WAREHOUSE: ${{ secrets.ONELAKE_WAREHOUSE }}
+          ONELAKE_IRC: https://onelake.table.fabric.microsoft.com/iceberg
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*"; exit 1; }
+          pass() { echo "PASS: $*"; }
+          # Every call is a fresh process, so each one re-creates the (temporary) secret first
+          q() { ./build/release/duckdb -noheader -list -c "CREATE SECRET az (TYPE azure, PROVIDER credential_chain, CHAIN 'cli', REFRESH 'auto'); $1" | tail -n 1; }
+
+          ./build/release/duckdb -c "SELECT version(), source_id FROM pragma_version()"
+
+          # 1. The secret is created and its token is redacted by default
+          [ "$(q "SELECT regexp_matches(secret_string, 'token=') AND NOT regexp_matches(secret_string, 'token=eyJ') FROM duckdb_secrets() WHERE name = 'az'")" = "true" ] \
+            || fail "token is not redacted in duckdb_secrets()"
+          pass "secret created, token redacted in duckdb_secrets()"
+
+          # 2. Unredacted: a JWT, refresh_info and an expiry in the future
+          TOKEN="$(q "SELECT regexp_extract(secret_string, 'token=([^;]+)', 1) FROM duckdb_secrets(redact := false) WHERE name = 'az'")"
+          echo "::add-mask::${TOKEN}"
+          [[ "${TOKEN}" == eyJ* ]] || fail "token is not a JWT"
+          pass "token is a JWT (${#TOKEN} chars)"
+          [ "$(q "SELECT regexp_matches(secret_string, 'refresh_info=') FROM duckdb_secrets(redact := false) WHERE name = 'az'")" = "true" ] \
+            || fail "no refresh_info"
+          pass "refresh_info stored"
+          EXPIRES_IN="$(q "SELECT (regexp_extract(secret_string, 'expiration_epoch_ms=(\d+)', 1)::BIGINT - epoch_ms(now())) // 1000 FROM duckdb_secrets(redact := false) WHERE name = 'az'")"
+          [ "${EXPIRES_IN}" -gt 0 ] || fail "token already expired (${EXPIRES_IN}s)"
+          pass "token expires in ${EXPIRES_IN}s"
+
+          # 3. OneLake's Iceberg REST catalog accepts the token
+          code="$(curl -sS -o config.json -w '%{http_code}' -H "Authorization: Bearer ${TOKEN}" \
+            "${ONELAKE_IRC}/v1/config?warehouse=${ONELAKE_WAREHOUSE}")"
+          [ "${code}" = "200" ] || { cat config.json; fail "GET /v1/config returned HTTP ${code}"; }
+          pass "GET /v1/config -> HTTP 200"
+          PREFIX="$(jq -r '.overrides.prefix // .defaults.prefix // empty' config.json)"
+          NS_URL="${ONELAKE_IRC}/v1/${PREFIX:+${PREFIX}/}namespaces"
+          code="$(curl -sS -o namespaces.json -w '%{http_code}' -H "Authorization: Bearer ${TOKEN}" "${NS_URL}")"
+          [ "${code}" = "200" ] || { cat namespaces.json; fail "GET namespaces returned HTTP ${code}"; }
+          pass "GET namespaces -> HTTP 200"
+          jq -c '.namespaces' namespaces.json
+
+          # 4. Replaying the options (what duckdb-iceberg does on refresh) yields a fresh token
+          [ "$(q "CREATE OR REPLACE SECRET az (TYPE azure, PROVIDER credential_chain, CHAIN 'cli', REFRESH 'auto');
+                  SELECT regexp_matches(secret_string, 'token=eyJ') FROM duckdb_secrets(redact := false) WHERE name = 'az'")" = "true" ] \
+            || fail "re-created secret has no token"
+          pass "re-created secret carries a token"
+
+          # 5. Negative control: a chain that cannot authenticate fails at CREATE SECRET
+          if err="$(env -u AZURE_CLIENT_ID -u AZURE_CLIENT_SECRET -u AZURE_TENANT_ID ./build/release/duckdb -c \
+                "CREATE SECRET e (TYPE azure, PROVIDER credential_chain, CHAIN 'env', REFRESH 'auto')" 2>&1)"; then
+            fail "CHAIN 'env' without credentials should not succeed"
+          fi
+          echo "${err}" | grep -q "Failed to fetch an Azure access token" || { echo "${err}"; fail "unexpected error"; }
+          pass "CHAIN 'env' without credentials fails with: $(echo "${err}" | grep -o 'Failed to fetch an Azure access token[^:]*')"
