@@ -63,7 +63,7 @@ jobs:
           fail() { echo "FAIL: $*"; exit 1; }
           pass() { echo "PASS: $*"; }
           # Every call is a fresh process, so each one re-creates the (temporary) secret first
-          q() { ./build/release/duckdb -noheader -list -c "CREATE SECRET az (TYPE azure, PROVIDER credential_chain, CHAIN 'cli', REFRESH 'auto'); $1" | tail -n 1; }
+          q() { ./build/release/duckdb -unredacted -noheader -list -c "CREATE SECRET az (TYPE azure, PROVIDER credential_chain, CHAIN 'cli', REFRESH 'auto'); $1" | tail -n 1; }
 
           ./build/release/duckdb -c "SELECT version(), source_id FROM pragma_version()"
 
