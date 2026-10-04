@@ -44,11 +44,43 @@ abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1998/l_shipmode=AIR/data_0.cs
 abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1998/l_shipmode=SHIP/data_0.csv
 abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1998/l_shipmode=TRUCK/data_0.csv
 
-# Check data integrity for Azure ADLS GEN2 storage account
-statement error
+# Recursive patterns, ** matches any number of directories (including none)
+query I
 SELECT file FROM glob('abfss://{ABFSS_DATA_DIR}/**/*.csv') ORDER BY file;
 ----
-<REGEX>:.*Not implemented Error:.*abfss.*recursive lookup patterns.*
+abfss://{ABFSS_DATA_DIR}/l.csv
+abfss://{ABFSS_DATA_DIR}/lineitem.csv
+abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1997/l_shipmode=AIR/data_0.csv
+abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1997/l_shipmode=SHIP/data_0.csv
+abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1997/l_shipmode=TRUCK/data_0.csv
+abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1998/l_shipmode=AIR/data_0.csv
+abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1998/l_shipmode=SHIP/data_0.csv
+abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1998/l_shipmode=TRUCK/data_0.csv
+
+query I
+SELECT count(*) FROM 'abfss://{ABFSS_DATA_DIR}/partitioned/**/l_shipmode=TRUCK/*.csv';
+----
+2317
+
+# Patterns below a directory given without wildcard
+query I
+SELECT file FROM glob('abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1997/l_shipmode=TRUCK/*') ORDER BY file;
+----
+abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1997/l_shipmode=TRUCK/data_0.csv
+
+query I
+SELECT file FROM glob('abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1997/l_shipmode=TRUCK/**') ORDER BY file;
+----
+abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=1997/l_shipmode=TRUCK/data_0.csv
+
+# A directory that does not exist matches nothing
+query I
+SELECT file FROM glob('abfss://{ABFSS_DATA_DIR}/does_not_exist/*.csv');
+----
+
+query I
+SELECT file FROM glob('abfss://{ABFSS_DATA_DIR}/does_not_exist/**/*.csv');
+----
 
 query I
 SELECT count(*) FROM 'abfss://{ABFSS_DATA_DIR}/partitioned/l_receipmonth=*/l_shipmode=TRUCK/*.csv';

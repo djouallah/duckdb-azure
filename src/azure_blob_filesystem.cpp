@@ -36,31 +36,6 @@ const string AzureBlobStorageFileSystem::SHORT_SCHEME = "az";
 const string AzureBlobStorageFileSystem::PATH_PREFIX = "azure://";
 const string AzureBlobStorageFileSystem::SHORT_PATH_PREFIX = "az://";
 
-// taken from s3fs.cpp TODO: deduplicate!
-static bool Match(vector<string>::const_iterator key, vector<string>::const_iterator key_end,
-                  vector<string>::const_iterator pattern, vector<string>::const_iterator pattern_end) {
-	while (key != key_end && pattern != pattern_end) {
-		if (*pattern == "**") {
-			if (std::next(pattern) == pattern_end) {
-				return true;
-			}
-			while (key != key_end) {
-				if (Match(key, key_end, std::next(pattern), pattern_end)) {
-					return true;
-				}
-				key++;
-			}
-			return false;
-		}
-		if (!Glob(key->data(), key->length(), pattern->data(), pattern->length())) {
-			return false;
-		}
-		key++;
-		pattern++;
-	}
-	return key == key_end && pattern == pattern_end;
-}
-
 //////// AzureBlobContextState ////////
 AzureBlobContextState::AzureBlobContextState(Azure::Storage::Blobs::BlobServiceClient client,
                                              const AzureOptions &options)
