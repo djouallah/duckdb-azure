@@ -1,0 +1,148 @@
+# Fork-only evidence for duckdb/duckdb-azure#80, not part of the PR.
+# Logs in with GitHub OIDC, writes a small partitioned tree to OneLake through the DFS endpoint
+# and globs it back with abfss://.
+name: OneLake abfss glob
+on:
+  push:
+    branches: [ abfss-glob-onelake-test ]
+
+permissions:
+  id-token: write
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  onelake:
+    name: abfss:// globs against OneLake
+    runs-on: ubuntu-latest
+    env:
+      VCPKG_TARGET_TRIPLET: x64-linux
+      VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
+      GEN: ninja
+      ONELAKE_WAREHOUSE: ${{ secrets.ONELAKE_WAREHOUSE }}
+      TEST_DIR: Files/glob80/${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: true
+
+      - name: Install ninja
+        run: sudo apt-get update -y -q && sudo apt-get install -y -q ninja-build
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11.1
+        with:
+          vcpkgGitCommitId: cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3
+
+      - name: Add ccache
+        uses: hendrikmuhs/ccache-action@main
+        continue-on-error: true
+        with:
+          variant: ccache
+          key: ${{ github.job }}
+
+      - name: Build
+        run: make release
+
+      - name: Azure login (GitHub OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Write a partitioned tree and glob it with abfss://
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*"; exit 1; }
+          pass() { echo "PASS: $*"; }
+
+          # ONELAKE_WAREHOUSE is <workspace>/<lakehouse>
+          WS="${ONELAKE_WAREHOUSE%%/*}"
+          LH="${ONELAKE_WAREHOUSE#*/}"
+          [ -n "${WS}" ] && [ -n "${LH}" ] && [ "${WS}" != "${ONELAKE_WAREHOUSE}" ] \
+            || fail "ONELAKE_WAREHOUSE is not <workspace>/<lakehouse>"
+          echo "::add-mask::${WS}"
+          echo "::add-mask::${LH}"
+          ROOT="abfss://onelake.dfs.fabric.microsoft.com/${WS}/${LH}/${TEST_DIR}"
+
+          SECRET="CREATE SECRET az (TYPE azure, PROVIDER credential_chain, CHAIN 'cli', ACCOUNT_NAME 'onelake');"
+          # Every call is a fresh process, so each one re-creates the (temporary) secret first
+          q() { ./build/release/duckdb -noheader -list -c "${SECRET} $1" | tail -n 1; }
+          check() {
+            local got
+            got="$(q "$3")" || fail "$1: query failed"
+            [ "${got}" = "$2" ] || fail "$1: expected '$2', got '${got}'"
+            pass "$1 -> ${got}"
+          }
+
+          ./build/release/duckdb -c "SELECT version(), source_id FROM pragma_version()"
+
+          # tree/p={0,1}/q={0,1,2}/data_0.csv (5 rows each), a non csv file next to one of them, a csv above the tree
+          W=""
+          for pv in 0 1; do
+            for qv in 0 1 2; do
+              W+="COPY (SELECT i FROM range(5) t(i)) TO '${ROOT}/tree/p=${pv}/q=${qv}/data_0.csv'; "
+            done
+          done
+          W+="COPY (SELECT 'x' AS note) TO '${ROOT}/tree/p=1/q=2/notes.txt' (FORMAT csv); "
+          W+="COPY (SELECT 1 AS i) TO '${ROOT}/top.csv'; "
+          ./build/release/duckdb -bail -c "${SECRET} ${W}" > /dev/null || fail "could not write the test tree"
+          pass "test tree written"
+
+          # 1. ** in the middle of the pattern (was: Not implemented Error)
+          check "<root>/**/*.csv" 7 "SELECT count(*) FROM glob('${ROOT}/**/*.csv')"
+          check "<root>/tree/**/*.csv" 6 "SELECT count(*) FROM glob('${ROOT}/tree/**/*.csv')"
+          check "<root>/tree/**/q=2/*.csv" 2 "SELECT count(*) FROM glob('${ROOT}/tree/**/q=2/*.csv')"
+          check "<root>/**/p=1/**/*.csv" 3 "SELECT count(*) FROM glob('${ROOT}/**/p=1/**/*.csv')"
+          check "rows of '<root>/tree/**/*.csv'" 30 "SELECT count(*) FROM '${ROOT}/tree/**/*.csv'"
+
+          # 2. Auto glob of a directory: <dir> -> <dir>/**/*.csv
+          check "rows of read_csv('<root>/tree')" 30 "SELECT count(*) FROM read_csv('${ROOT}/tree')"
+          check "rows of read_csv('<root>/tree') WHERE p = 1 AND q = 2" 5 \
+            "SELECT count(*) FROM read_csv('${ROOT}/tree') WHERE p = 1 AND q = 2"
+
+          # 3. The patterns of the issue: wildcards below nested k=v directories
+          check "<root>/tree/p=1/q=2/data_0.csv" 1 "SELECT count(*) FROM glob('${ROOT}/tree/p=1/q=2/data_0.csv')"
+          check "<root>/tree/p=1/q=2/*.csv" 1 "SELECT count(*) FROM glob('${ROOT}/tree/p=1/q=2/*.csv')"
+          check "<root>/tree/p=1/q=2/*" 2 "SELECT count(*) FROM glob('${ROOT}/tree/p=1/q=2/*')"
+          check "<root>/tree/p=1/q=2/**" 2 "SELECT count(*) FROM glob('${ROOT}/tree/p=1/q=2/**')"
+          check "<root>/tree/p=1/**" 4 "SELECT count(*) FROM glob('${ROOT}/tree/p=1/**')"
+          check "file of <root>/tree/p=1/q=2/*.csv" "${ROOT}/tree/p=1/q=2/data_0.csv" \
+            "SELECT file FROM glob('${ROOT}/tree/p=1/q=2/*.csv')"
+
+          # 4. Patterns without ** still list level by level
+          check "<root>/tree/p=*/q=1/*.csv" 2 "SELECT count(*) FROM glob('${ROOT}/tree/p=*/q=1/*.csv')"
+          check "<root>/tree/*/*/*.csv" 6 "SELECT count(*) FROM glob('${ROOT}/tree/*/*/*.csv')"
+          check "<root>/tree/*" 0 "SELECT count(*) FROM glob('${ROOT}/tree/*')"
+
+          # 5. A directory that does not exist matches nothing (was: 404 The specified path does not exist)
+          check "<root>/nope/*.csv" 0 "SELECT count(*) FROM glob('${ROOT}/nope/*.csv')"
+          check "<root>/nope/**/*.csv" 0 "SELECT count(*) FROM glob('${ROOT}/nope/**/*.csv')"
+
+          # 6. Probe, not a check: a directory name the SDK has to percent-encode
+          if ./build/release/duckdb -bail -c "${SECRET} COPY (SELECT 1 AS i) TO '${ROOT}/my dir/data_0.csv';" > /dev/null \
+            && got="$(q "SELECT count(*) FROM glob('${ROOT}/my dir/*.csv')")"; then
+            echo "PROBE: '<root>/my dir/*.csv' -> ${got} (1 expected)"
+          else
+            echo "PROBE: globbing a directory with a space failed"
+          fi
+
+      - name: Remove the test tree
+        if: always()
+        continue-on-error: true
+        run: |
+          WS="${ONELAKE_WAREHOUSE%%/*}"
+          LH="${ONELAKE_WAREHOUSE#*/}"
+          echo "::add-mask::${WS}"
+          echo "::add-mask::${LH}"
+          TOKEN="$(az account get-access-token --resource https://storage.azure.com --query accessToken --output tsv)"
+          echo "::add-mask::${TOKEN}"
+          curl -sS -o /dev/null -w 'DELETE test tree -> HTTP %{http_code}\n' -X DELETE \
+            -H "Authorization: Bearer ${TOKEN}" -H "x-ms-version: 2023-11-03" \
+            "https://onelake.dfs.fabric.microsoft.com/${WS}/${LH}/${TEST_DIR}?recursive=true"
